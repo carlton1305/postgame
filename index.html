@@ -237,6 +237,8 @@ progress{accent-color:var(--accent)}
 .cg-wrap piece.bishop.black{background-image:url(https://cdn.jsdelivr.net/gh/lichess-org/lila@e24fdcc6624d369a38f9f40b3f36baaa9464a6e4/public/piece/staunty/bB.svg)}
 .cg-wrap piece.knight.black{background-image:url(https://cdn.jsdelivr.net/gh/lichess-org/lila@e24fdcc6624d369a38f9f40b3f36baaa9464a6e4/public/piece/staunty/bN.svg)}
 .cg-wrap piece.pawn.black{background-image:url(https://cdn.jsdelivr.net/gh/lichess-org/lila@e24fdcc6624d369a38f9f40b3f36baaa9464a6e4/public/piece/staunty/bP.svg)}
+.choices{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:8px}
+.choices button{width:100%;text-align:left}
 </style>
 </head>
 <body>
@@ -262,6 +264,7 @@ progress{accent-color:var(--accent)}
       <textarea id="pgn" rows="6" spellcheck="false"></textarea>
     </details>
     <p class="error" id="error" role="alert" hidden></p>
+    <ul id="choices" class="choices" hidden></ul>
     <button class="primary" id="go" type="submit">Review game</button>
   </form>
   <section id="recent" hidden><h2>Recent reviews</h2><ul></ul></section>
@@ -400,7 +403,7 @@ function parseLink(text) {
 
 async function getJson(url, notFound) {
   let r;
-  try { r = await fetch(url); }
+  try { r = await fetch(url, { cache: 'no-cache' }); }
   catch { throw new UserError('Could not reach ' + new URL(url).hostname + '. Check your connection and try again.'); }
   if (r.status === 404) throw new UserError(notFound);
   if (r.status === 429) throw new UserError('That site is limiting requests right now. Wait a minute and try again.');
@@ -425,6 +428,43 @@ const chesscomArchives = async user => (await getJson(
 
 const liveId = g => (/\/live\/(\d+)$/.exec(g.url) || [])[1];
 
+/* Chess.com's long game ids contain the time the game was created. */
+function uuidTime(id) {
+  const p = id.split('-');
+  return Number(BigInt('0x' + p[2].slice(1) + p[1] + p[0]) / 10000n) - 12219292800000;
+}
+/* The normal game list can lag by an hour or more, but the PGN version of the same month is made on
+   request and is up to date. It only has long ids, so new games are matched to the number in the link by
+   time: numbers are handed out in order, somewhere around 300 to 3,000 a second. */
+async function fetchUnlisted(link, username, months, listed) {
+  const now = new Date(), thisMonth = `${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+  const base = `https://api.chess.com/pub/player/${encodeURIComponent(username.toLowerCase())}/games/`;
+  const tags = [...new Set([...months.slice(-1).map(m => m.slice(-7)), thisMonth])];
+  const known = new Set(listed.map(g => g.uuid)), fresh = [];
+  for (const tag of tags) {
+    const r = await fetch(base + tag + '/pgn', { cache: 'no-cache' });
+    if (!r.ok) continue;
+    for (const pgn of (await r.text()).split(/\n\s*\n(?=\[Event )/)) {
+      const h = Object.fromEntries([...pgn.matchAll(/^\[(\w+) "([^"]*)"\]/gm)].map(m => [m[1], m[2]]));
+      const id = (UUID.exec(h.Link || '') || [''])[0].toLowerCase();
+      if (!id || id[14] !== '1' || known.has(id) || !/\/live\//.test(h.Link) || (h.Variant && !/^(standard|chess)$/i.test(h.Variant))) continue;
+      known.add(id);
+      fresh.push({ pgn, h, at: uuidTime(id) });
+    }
+  }
+  const last = listed.filter(liveId).sort((a, b) => liveId(b) - liveId(a))[0];
+  const ahead = last ? +link.id - liveId(last) : 0;
+  const since = last?.uuid?.[14] === '1' ? uuidTime(last.uuid) : 0;
+  const near = !since ? fresh : fresh.filter(g => {
+    const seconds = (g.at - since) / 1000;
+    return seconds > 0 && seconds > ahead / 3000 - 60 && seconds < ahead / 300 + 60;
+  });
+  return near.sort((a, b) => b.at - a.at).map(({ pgn, h, at }) => ({
+    at, white: h.White, black: h.Black, result: h.Result,
+    src: { pgn, you: h.Black.toLowerCase() === username.toLowerCase() ? 'b' : 'w', site: 'chesscom', link: near.length === 1 ? `https://www.chess.com/game/live/${link.id}` : h.Link },
+  }));
+}
+
 /* The public API has no lookup by game id, so find the game in the player's monthly archives.
    Live ids only go up over time, which allows a binary search. */
 async function fetchChesscom(link, username, onStatus) {
@@ -432,6 +472,8 @@ async function fetchChesscom(link, username, onStatus) {
   if (!username) throw new UserError('Enter the Chess.com username of either player.');
   onStatus('Looking through ' + username + "'s games…");
   const months = await chesscomArchives(username);
+  const newest = months[months.length - 1];
+  monthCache.delete(newest); // still growing, so always ask again
   const isIt = g => g.url.toLowerCase().endsWith('/' + link.id) || g.uuid === link.id || (link.uuid && (g.pgn || '').toLowerCase().includes(link.id));
   let found = null;
 
@@ -454,9 +496,7 @@ async function fetchChesscom(link, username, onStatus) {
   } else {
     let order = months.map((_, i) => i).reverse();
     if (link.uuid && link.id[14] === '1') { // time-based id: start at the month it was made
-      const p = link.id.split('-');
-      const ms = Number(BigInt('0x' + p[2].slice(1) + p[1] + p[0]) / 10000n) - 12219292800000;
-      const d = new Date(ms);
+      const d = new Date(uuidTime(link.id));
       const tag = `${d.getUTCFullYear()}/${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
       const at = months.findIndex(m => m.slice(-7) >= tag);
       if (at >= 0) order = [...order.filter(i => i >= at).reverse(), ...order.filter(i => i < at)];
@@ -467,6 +507,20 @@ async function fetchChesscom(link, username, onStatus) {
     }
   }
   if (!found && months.some(m => unreadable.has(m))) throw new UserError('Chess.com did not return some months of that archive, and the game was not in the rest. Try again in a minute, or paste the PGN.');
+  const listed = newest ? await chesscomMonth(newest) : [];
+  if (!found && !link.uuid && !link.daily && +link.id > Math.max(0, ...listed.map(liveId).filter(Boolean).map(Number))) {
+    onStatus('Checking your newest games…');
+    const options = await fetchUnlisted(link, username, months, listed).catch(e => { console.warn(e); return []; });
+    if (options.length === 1) return options[0].src;
+    if (options.length) {
+      const pick = new UserError('Chess.com is still adding your newest games, so the link could be any of these. Which one is it?');
+      pick.options = options;
+      throw pick;
+    }
+    const e = new UserError("Chess.com hasn't added this game to its public list yet, which can take an hour or more after you play. Press Review game to check again later, or review it now by pasting its PGN: on Chess.com, open the game, choose Share, then PGN, and copy the text into the box above.");
+    e.wantPgn = true;
+    throw e;
+  }
   if (!found) throw new UserError(`That game isn't in ${username}'s public archive. Check the username is one of the two players. Games played in the last few hours can take a while to appear; pasting the PGN always works.`);
   if (found.rules !== 'chess') throw new UserError('Only standard chess can be reviewed, and this game is a variant.');
   const you = found.black.username.toLowerCase() === username.toLowerCase() ? 'b' : 'w';
@@ -1087,7 +1141,7 @@ function syncForm() {
   if (l?.username && !$('user').value) $('user').value = l.username;
 }
 function fail(msg) {
-  $('error').textContent = msg; $('error').hidden = !msg;
+  $('error').textContent = msg; $('error').hidden = !msg; $('choices').hidden = true;
 }
 function renderRecent() {
   const list = store.get('recent', []);
@@ -1105,7 +1159,11 @@ $('form').addEventListener('submit', async e => {
   e.preventDefault();
   fail('');
   const pgn = $('pgn').value.trim(), text = $('link').value.trim();
-  if ($('pgnBox').open && pgn) return run(async () => ({ pgn, you: 'w', site: 'pgn', link: '' }));
+  if ($('pgnBox').open && pgn) {
+    const black = (/\[Black "([^"]*)"\]/.exec(pgn) || [])[1] || '';
+    const you = black && black.toLowerCase() === $('user').value.trim().toLowerCase() ? 'b' : 'w';
+    return run(async () => ({ pgn, you, site: 'pgn', link: '' }));
+  }
   if (!text) return fail('Paste a game link first.');
   const link = parseLink(text);
   if (!link) return fail("That doesn't look like a Chess.com or Lichess link.");
@@ -1165,6 +1223,19 @@ async function run(getSource, saved) {
     if (!(err instanceof UserError)) console.error(err);
     screen('start'); renderRecent();
     fail(err instanceof UserError ? err.message : 'Something went wrong during the review. Try again, or paste the PGN.');
+    if (err.wantPgn) $('pgnBox').open = true;
+    if (err.options) {
+      $('choices').hidden = false;
+      $('choices').replaceChildren(...err.options.slice(0, 12).map(o => {
+        const li = document.createElement('li'), b = document.createElement('button');
+        b.type = 'button';
+        const time = new Date(o.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+        b.textContent = `${o.white} vs ${o.black}, ${o.result.replaceAll('1/2', '½')}, started ${time}`;
+        b.onclick = () => { fail(''); run(async () => o.src); };
+        li.append(b);
+        return li;
+      }));
+    }
   }
 }
 function recompute() {
