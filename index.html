@@ -259,8 +259,8 @@ progress{accent-color:var(--accent)}
       <p class="hint">Chess.com only shares games through a player's archive. The game is reviewed from this player's side.</p>
     </div>
     <details id="pgnBox">
-      <summary>Paste a PGN instead</summary>
-      <label for="pgn">PGN</label>
+      <summary>Paste the moves or PGN instead</summary>
+      <label for="pgn">Moves or PGN</label>
       <textarea id="pgn" rows="6" spellcheck="false"></textarea>
     </details>
     <p class="error" id="error" role="alert" hidden></p>
@@ -538,10 +538,50 @@ async function fetchLichess(link, onStatus) {
   return { pgn: await r.text(), you: link.side, site: 'lichess', link: 'https://lichess.org/' + link.id };
 }
 
+/* Reads move lists that aren't proper PGN, such as "1.d4d5 2.Bf4Nf6" copied off a page. Moves that are
+   stuck together are split by trying the legal ones, backing up when a split leads nowhere. */
+function readMoveList(text) {
+  const headers = [...text.matchAll(/^\s*\[(\w+)\s+"([^"]*)"\]/gm)];
+  let t = text.replace(/^\s*\[\w+\s+"[^"]*"\]\s*$/gm, ' ').replace(/\{[^}]*\}/g, ' ').replace(/\$\d+/g, ' ')
+    .replace(/[♔♚]/g, 'K').replace(/[♕♛]/g, 'Q').replace(/[♖♜]/g, 'R').replace(/[♗♝]/g, 'B').replace(/[♘♞]/g, 'N').replace(/[♙♟\uFE0E\uFE0F]/g, '')
+    .replace(/[–—]/g, '-').replace(/\b0-0-0/g, 'O-O-O').replace(/\b0-0(?!-)/g, 'O-O').trim();
+  const end = /(1-0|0-1|1\/2-1\/2|½-½|\*)$/.exec(t);
+  if (end) t = t.slice(0, end.index).trim();
+  const c = new Chess(), dead = new Set();
+  let far = 0, farMove = 1, steps = 0;
+  const walk = from => {
+    const gap = /^(?:\s|\d+\s*(?:\.+|…))*/.exec(t.slice(from))[0], at = from + gap.length;
+    const number = [...gap.matchAll(/\d+/g)].pop();
+    if (number && at < t.length && +number[0] !== c.moveNumber()) return false;
+    if (at >= far) { far = at; farMove = c.moveNumber(); }
+    if (at >= t.length) return true;
+    const key = at + ' ' + c.fen();
+    if (dead.has(key) || ++steps > 20000) return false;
+    const fits = c.moves().map(san => [san, bare(san)]).filter(([, b]) => t.startsWith(b, at)).sort((a, b) => b[1].length - a[1].length);
+    for (const [san, b] of fits) {
+      c.move(san);
+      if (walk(at + b.length + /^[+#!?]*/.exec(t.slice(at + b.length))[0].length)) return true;
+      c.undo();
+    }
+    dead.add(key);
+    return false;
+  };
+  if (!walk(0)) {
+    if (farMove < 2) throw new UserError("Those moves couldn't be read. Paste the PGN or the list of moves, starting from move 1.");
+    throw new UserError(`The moves make sense up to move ${farMove}, but not from "${t.slice(far, far + 12).split(/\s/)[0]}". Check that part, or paste the full PGN.`);
+  }
+  for (const [, k, v] of headers) c.setHeader(k, v);
+  if (end) c.setHeader('Result', end[0].replace('½-½', '1/2-1/2'));
+  return c;
+}
+
 function parseGame({ pgn, you, site, link }) {
-  const c = new Chess();
+  let c = new Chess();
   try { c.loadPgn(pgn.trim()); }
-  catch { throw new UserError("That PGN couldn't be read. Copy the whole PGN, including the moves."); }
+  catch {
+    if (/\[(FEN|SetUp) "/.test(pgn)) throw new UserError("That PGN couldn't be read. Copy the whole PGN, including the moves.");
+    c = readMoveList(pgn);
+  }
   const h = c.getHeaders();
   const variant = (h.Variant || 'Standard').toLowerCase();
   if (!['standard', 'from position', 'chess'].includes(variant)) throw new UserError(`Only standard chess can be reviewed, and this game is ${h.Variant}.`);
@@ -1165,6 +1205,7 @@ $('form').addEventListener('submit', async e => {
     return run(async () => ({ pgn, you, site: 'pgn', link: '' }));
   }
   if (!text) return fail('Paste a game link first.');
+  if (/^1\s*\./.test(text)) return run(async () => ({ pgn: text, you: 'w', site: 'pgn', link: '' }));
   const link = parseLink(text);
   if (!link) return fail("That doesn't look like a Chess.com or Lichess link.");
   if (link.bad) return fail("That link doesn't point to a single game. Open the game and copy its address.");
